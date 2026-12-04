@@ -1,0 +1,8 @@
+fastapi>=0.110
+uvicorn[standard]>=0.27
+geoip2>=4.8
+httpx>=0.27
+
+# Prihlaseni proti LDAP (OpenLDAP/lldap). Nepovinne — bez nej plati
+# lokalni ucty z [auth] a modul se jen preskoci.
+ldap3>=2.9
