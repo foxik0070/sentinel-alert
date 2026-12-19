@@ -1,0 +1,61 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# Runtime data — SQLite, stats, persisted state
+data/alerts.db
+data/sentinel.db
+data/domains.json
+data/sniproxy_stats.json
+data/fsc_hosts.json
+data/topo.json
+data/topology.json
+data/settings.json
+data/net_settings.json
+data/svc_settings.json
+data/services.json
+data/proxy_stats.json
+
+# Sentinel credentials (configured via UI or setup.sh)
+data/sentinel.json
+
+# GeoIP databases (large binaries, download separately via setup.sh)
+data/GeoLite2-City.mmdb
+data/GeoLite2-ASN.mmdb
+
+# SSH keys — never commit private keys
+conf/id_ed25519
+conf/id_ed25519.pub
+
+# Node
+node_modules/
+package-lock.json
+
+# Claude Code session data and personal work scripts
+.claude/
+work/
+resume.sh
+resume-work.sh
+
+# pytest
+.pytest_cache/
+
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+data/backups/
+data/reports/
+data/watchlist.json
+CLAUDE.md
+devel.md
