@@ -1,0 +1,179 @@
+"""Threat intelligence, IP enrichment, watchlist, playbooks and feeds."""
+
+import alerts
+import asyncio
+import geoip
+import intel_ext
+import playbooks
+import threatintel
+from fastapi import Body, Request
+from fastapi.responses import JSONResponse, Response
+from fastapi import APIRouter
+
+from app_core import _audit, _client_ip, _is_authed, _query
+
+
+router = APIRouter()
+
+@router.get("/api/threatintel/status")
+def threatintel_status(request: Request):
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    return threatintel.stats()
+
+
+@router.get("/api/ip/{ip}/enrich")
+async def ip_enrich(request: Request, ip: str):
+    """External lookup (AbuseIPDB/VirusTotal/Shodan/GreyNoise) — configured ones only."""
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    return await asyncio.to_thread(intel_ext.enrich_all, ip)
+
+
+@router.get("/feed.xml")
+def rss_feed(request: Request):
+    """RSS 2.0 feed of recent attacks."""
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    rows = _query(
+        "SELECT ts, src_ip, protocol, country, isp, dst_port FROM attacks "
+        "ORDER BY ts DESC LIMIT 40")
+
+    def _esc(v):
+        return (str(v).replace("&", "&amp;").replace("<", "&lt;")
+                .replace(">", "&gt;").replace('"', "&quot;"))
+    items = []
+    for r in rows:
+        title = f"{(r['protocol'] or '?').upper()} attack from {r['src_ip']} ({r['country']})"
+        desc = f"port {r['dst_port']} · {r['isp']}"
+        items.append(
+            f"<item><title>{_esc(title)}</title>"
+            f"<description>{_esc(desc)}</description>"
+            f"<guid isPermaLink=\"false\">{_esc(r['src_ip'])}-{_esc(r['ts'])}</guid>"
+            f"<pubDate>{_esc(r['ts'])}</pubDate></item>")
+    xml = ('<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0"><channel>'
+           '<title>Sentinel-Alert — attacks</title>'
+           '<description>Recent honeypot/fail2ban attacks</description>'
+           '<link>/</link>' + "".join(items) + "</channel></rss>")
+    return Response(xml, media_type="application/rss+xml")
+
+
+@router.get("/alertmanager-rules.yml")
+def alertmanager_rules(request: Request):
+    """Prometheus alerting rules for /metrics (import into Alertmanager)."""
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    rules = """groups:
+  - name: sentinel-alert
+    rules:
+      - alert: SentinelAttackSpike
+        expr: sentinel_attacks_last_hour > 500
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Sentinel: attack spike ({{ $value }} in last hour)"
+      - alert: SentinelDeviceOffline
+        expr: sentinel_devices{state="online"} / sentinel_devices{state="total"} < 0.5
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Sentinel: over half of LAN devices offline"
+      - alert: SentinelPiholeDown
+        expr: sentinel_pihole_instances_connected == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Sentinel: no PiHole instance connected"
+      - alert: SentinelDown
+        expr: up{job="sentinel-alert"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Sentinel-Alert scrape target down"
+"""
+    return Response(rules, media_type="text/yaml",
+                    headers={"Content-Disposition": 'attachment; filename="alertmanager-rules.yml"'})
+
+
+@router.get("/api/playbooks")
+def playbooks_get(request: Request):
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    return playbooks.load_rules()
+
+
+@router.post("/api/playbooks")
+def playbooks_save(request: Request, payload: list = Body(...)):
+    if not _is_authed(request, require_admin=True):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    if not isinstance(payload, list):
+        return JSONResponse({"ok": False, "error": "expected list"}, status_code=400)
+    playbooks.save_rules(payload)
+    _audit(_client_ip(request), "playbooks_save", f"{len(payload)} rules")
+    return {"ok": True, "count": len(payload)}
+
+
+# ── Watchlist + IP intelligence ───────────────────────────────────────────────
+@router.get("/api/watchlist")
+def watchlist_get(request: Request):
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    return alerts.load_watchlist()
+
+
+@router.post("/api/watchlist")
+def watchlist_add(request: Request, payload: dict = Body(...)):
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    entry = (payload.get("ip") or "").strip()
+    if not entry:
+        return JSONResponse({"ok": False, "error": "ip required"}, status_code=400)
+    alerts.save_watchlist(alerts.load_watchlist() + [entry])
+    _audit(_client_ip(request), "watchlist_add", entry)
+    return {"ok": True, "watchlist": alerts.load_watchlist()}
+
+
+@router.delete("/api/watchlist/{entry:path}")
+def watchlist_del(entry: str, request: Request):
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    items = [i for i in alerts.load_watchlist() if i != entry]
+    alerts.save_watchlist(items)
+    _audit(_client_ip(request), "watchlist_del", entry)
+    return {"ok": True, "watchlist": items}
+
+
+@router.get("/api/ip/{ip}/intel")
+def ip_intel(request: Request, ip: str):
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    lat, lon, country, isp = geoip.lookup(ip)
+    protos = _query(
+        "SELECT COALESCE(protocol,'?') AS protocol, COUNT(*) AS n, "
+        "MIN(ts) AS first_ts, MAX(ts) AS last_ts "
+        "FROM attacks WHERE src_ip=? GROUP BY protocol ORDER BY n DESC", (ip,))
+    ports = _query(
+        "SELECT dst_port, COUNT(*) AS n FROM attacks WHERE src_ip=? "
+        "GROUP BY dst_port ORDER BY n DESC LIMIT 8", (ip,))
+    recent = _query(
+        "SELECT ts, protocol, dst_port, payload FROM attacks WHERE src_ip=? "
+        "ORDER BY ts DESC LIMIT 12", (ip,))
+    bans = _query(
+        "SELECT COUNT(*) AS n, MAX(timestamp) AS last FROM ban_history WHERE ip=?", (ip,))
+    # Reputation score 0-100 (higher = worse): attacks + vectors + bans + threat-intel
+    total_atk = sum(p["n"] for p in protos)
+    ban_n = (bans[0]["n"] if bans else 0) or 0
+    score = min(100, (
+        min(50, total_atk)            # attack volume (max 50)
+        + len(protos) * 8             # number of vectors
+        + min(20, ban_n * 5)          # fail2ban bans
+        + (25 if threatintel.is_known_bad(ip) else 0)  # threat-intel feed
+    ))
+    return {
+        "ip": ip, "lat": lat, "lon": lon, "country": country, "isp": isp,
+        "asn": geoip.lookup_asn(ip), "watched": alerts.is_watched(ip),
+        "known_bad": threatintel.is_known_bad(ip),
+        "reputation": score,
+        "protocols": protos, "ports": ports, "recent": recent,
+        "bans": bans[0] if bans else {},
+    }

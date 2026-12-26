@@ -1,0 +1,179 @@
+"""The web service's side of the honeypot: either start the listeners here, or take events from the honeypot's service.
+
+Everything that arrives on the socket comes from the process that faces the internet and is treated as untrusted. It can
+only say "this address connected to this service and sent this text" (or "played the decoy game"): the port comes from
+the configuration here, the country and ISP are looked up here, the address must be a public one, sizes and rates are
+limited. Nothing in a message is a command, a file name or a host to contact.
+"""
+import asyncio
+import ipaddress
+import json
+import os
+import re
+import time
+from datetime import datetime, timedelta
+
+import conf
+import decoy
+import honeypot
+import netbind
+
+MAX_LINE = 65536
+MAX_EVENTS_PER_MIN = 1200       # all events together
+MAX_ADDRESSES_PER_HOUR = 2000   # different source addresses: each of them can end up blocked on the router
+MAX_CONNECTIONS = 2
+
+
+# uvloop (under uvicorn) closes a server nobody refers to: every server started here is kept for the process's life.
+_servers = []
+_events = None      # (server, inode of its socket file)
+
+
+async def start_listeners(queue):
+    """The honeypot's own listeners in this process (running from git, or the split is switched off)."""
+    hosts, bad = netbind.resolve_all(conf.HONEYPOT_HOST)
+    for entry, why in bad:
+        print(f"honeypot: ignoring listen address {entry!r}: {why}")
+    started = await honeypot.start(queue, host=hosts or [netbind.LOOPBACK], ssh_port=conf.HONEYPOT_SSH_PORT,
+                                http_port=conf.HONEYPOT_HTTP_PORT, extra=conf.HONEYPOT_EXTRA,
+                                ssh_capture=conf.HONEYPOT_SSH_CAPTURE)
+    _servers.extend(started)
+    return started
+
+
+async def start(queue):
+    """At the web service's start: take events from the honeypot's service, or listen here; nothing when switched off."""
+    if not conf.HONEYPOT_ENABLED:
+        print("honeypot: switched off by [honeypot] enabled")
+    elif conf.HONEYPOT_SOCKET:      # the listeners run as their own service, here only its events arrive
+        await serve(queue, conf.HONEYPOT_SOCKET)
+    else:
+        await start_listeners(queue)
+
+
+def _ports() -> dict:
+    ports = {"ssh": conf.HONEYPOT_SSH_PORT, "http": conf.HONEYPOT_HTTP_PORT}
+    ports.update({n: honeypot.EXTRA_SERVICES[n][0] for n in conf.HONEYPOT_EXTRA if n in honeypot.EXTRA_SERVICES})
+    return ports
+
+
+class _Limits:
+    def __init__(self):
+        self.minute, self.count = 0.0, 0
+        self.hour, self.addresses = 0.0, set()
+        self.dropped, self.said = 0, 0.0
+
+    def admit(self, ip: str) -> bool:
+        now = time.monotonic()
+        if now - self.minute >= 60:
+            self.minute, self.count = now, 0
+        if now - self.hour >= 3600:
+            self.hour, self.addresses = now, set()
+        if self.count >= MAX_EVENTS_PER_MIN or (ip not in self.addresses and len(self.addresses) >= MAX_ADDRESSES_PER_HOUR):
+            self.dropped += 1
+            if now - self.said >= 60:
+                print(f"honeypot: {self.dropped} event(s) over the limit were dropped", flush=True)
+                self.said, self.dropped = now, 0
+            return False
+        self.count += 1
+        self.addresses.add(ip)
+        return True
+
+
+def _text(value, limit) -> str:
+    return value[:limit].encode("utf-8", "replace").decode("utf-8") if isinstance(value, str) else ""
+
+
+def _time(value) -> str:
+    """The honeypot's time of the session (it may have waited in its buffer), if it is believable; else now."""
+    now = datetime.now()
+    try:
+        ts = datetime.fromisoformat(value)
+        if ts.tzinfo is None and now - timedelta(hours=1) <= ts <= now + timedelta(minutes=1):
+            return ts.isoformat()
+    except (TypeError, ValueError):
+        pass
+    return now.isoformat()
+
+
+async def handle_message(line: bytes, limits) -> bool:
+    """One message of the honeypot. False = refused."""
+    try:
+        msg = json.loads(line)
+        kind, ip = msg["kind"], msg["src_ip"]
+        if not isinstance(ip, str) or "%" in ip:
+            return False
+        addr = ipaddress.ip_address(ip)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return False
+    ip = str(addr)
+    public = not (honeypot._is_private(ip) or addr.is_multicast or addr.is_unspecified or addr.is_reserved)
+    if kind == "maze":          # also from inside: the decoy file of an agent is read by somebody in the network
+        if not limits.admit(ip):
+            return False
+        host = decoy.host_of(_text(msg.get("token"), 120))
+        if host:
+            decoy.token_used(host, ip)
+        elif public:
+            decoy.played(ip)
+        return True
+    protocol = msg.get("protocol")
+    ports = _ports()
+    if kind != "attack" or not isinstance(protocol, str) or protocol not in ports or not public or not limits.admit(ip):
+        return False
+    ja3 = _text(msg.get("ja3"), 32)
+    await honeypot._publish(_time(msg.get("ts")), protocol, ports[protocol], ip,
+                            _text(msg.get("payload"), honeypot.MAX_SESSION), _text(msg.get("creds"), honeypot.MAX_SESSION),
+                            ja3 if re.fullmatch(r"[0-9a-f]{32}", ja3) else "")
+    return True
+
+
+def listening(path: str) -> bool:
+    """Is the event socket still served and still the file the honeypot connects to?"""
+    try:
+        return bool(_events) and _events[0].is_serving() and os.stat(path).st_ino == _events[1]
+    except OSError:
+        return False
+
+
+async def serve(queue, path: str):
+    """Listen for the honeypot's service. Access is limited by the directory of the socket (the package makes it
+    readable for the web service and the honeypot only)."""
+    global _events
+    if _events:             # reopening: the old one is dead or its file is gone
+        _events[0].close()
+        _servers.remove(_events[0])
+        _events = None
+    honeypot._broadcast_queue = queue
+    limits = _Limits()
+    open_ = set()
+
+    async def client(reader, writer):
+        if len(open_) >= MAX_CONNECTIONS:
+            open_.pop().close()         # a restarted honeypot replaces a connection left behind
+        open_.add(writer)
+        try:
+            while True:
+                line = await reader.readline()
+                if not line.endswith(b"\n"):
+                    break
+                try:
+                    await handle_message(line, limits)
+                except Exception as e:
+                    print(f"honeypot: event not stored: {e}", flush=True)
+        except (ValueError, ConnectionError):       # a line over MAX_LINE: the connection ends
+            pass
+        finally:
+            open_.discard(writer)
+            writer.close()
+
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    server = await asyncio.start_unix_server(client, path, limit=MAX_LINE)
+    os.chmod(path, 0o666)
+    _servers.append(server)
+    _events = (server, os.stat(path).st_ino)
+    print(f"Honeypot events: waiting on {path}")
+    return server
