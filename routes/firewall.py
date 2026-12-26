@@ -1,0 +1,191 @@
+"""MikroTik, fail2ban and geoblock routes."""
+
+import asyncio
+import collector
+import conf
+import mikrotik
+from fastapi import Body, Request
+from fastapi.responses import JSONResponse
+from fastapi import APIRouter
+
+import app_core
+from app_core import _auto_blocked, _auto_hits, _audit, _auto_block_ignored, _client_ip, _has_service_token, _is_authed, _is_public_ip, _notify_block, _query
+
+
+router = APIRouter()
+
+# ── MikroTik ─────────────────────────────────────────────────────────────────
+
+@router.get("/api/mikrotik/data")
+def mikrotik_data(request: Request):
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    return mikrotik.current()
+
+
+@router.get("/api/mikrotik/blocked")
+def mikrotik_blocked(request: Request):
+    """Addresses on the blocked_ips list with the time they were added.
+
+    From this the UI shows for an attacker that it is already blocked — and above all whether
+    it keeps attacking AFTER the block. That means the block on the router is not effective.
+    """
+    if not (_has_service_token(request) or _is_authed(request)):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    out = {}
+    data = mikrotik.current()
+    for e in list(data.get("lists") or []):
+        if e.get("list") != "blocked_ips" or not e.get("address"):
+            continue
+        out[e["address"]] = {"since": e.get("creation_time", ""),
+                             "comment": e.get("comment", ""),
+                             "timeout": e.get("timeout", "")}
+    return {"ips": out, "count": len(out),
+            "connected": bool(data.get("connected"))}
+
+
+@router.post("/api/mikrotik/block-batch")
+async def mikrotik_block_batch(request: Request, payload: dict = Body(...)):
+    """Bulk block of several IPs with a single SSH call."""
+    # Writing to the firewall: admin only (previously any login was enough).
+    if not _is_authed(request, allow_token=False, require_admin=True):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    if not conf.router_blocking():
+        return JSONResponse({"ok": False, "error": "MikroTik is not configured"}, status_code=400)
+    ips = [str(i).strip() for i in payload.get("ips", []) if _is_public_ip(str(i).strip())][:200]
+    skipped = [i for i in ips if _auto_block_ignored(i)]
+    ips = [i for i in ips if i not in skipped]
+    if not ips:
+        return JSONResponse({"ok": False, "error": "no valid ips"}, status_code=400)
+    timeout = str(payload.get("timeout", "1w"))
+    n, err = await asyncio.to_thread(mikrotik.block_ips_batch, ips, "sentinel-bulk", timeout)
+    if n:
+        _audit(_client_ip(request), "mikrotik_block_batch", f"{n} IP")
+    return {"ok": bool(n), "blocked": n, "error": err, "whitelisted": skipped}
+
+
+@router.post("/api/mikrotik/block")
+async def mikrotik_block(request: Request, payload: dict = Body(...)):
+    service = _has_service_token(request)
+    if not (service or _is_authed(request, allow_token=False, require_admin=True)):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    ip      = (payload.get("ip") or "").strip()
+    if service and not _is_public_ip(ip):
+        return JSONResponse({"ok": False, "error": "only public addresses"}, status_code=400)
+    comment = (payload.get("comment") or "sentinel").strip()
+    timeout = (payload.get("timeout") or "1w").strip()
+    if not ip:
+        return JSONResponse({"ok": False, "error": "ip required"}, status_code=400)
+    _audit("service:sentinel" if service else _client_ip(request), "mikrotik_block", f"{ip} {timeout}")
+    ok, err = mikrotik.block_ip(ip, comment, timeout)
+    if ok:
+        asyncio.run_coroutine_threadsafe(
+            _notify_block(ip, comment, timeout), app_core._loop
+        )
+    return {"ok": ok, "error": err if not ok else ""}
+
+
+@router.post("/api/mikrotik/unblock")
+async def mikrotik_unblock(request: Request, payload: dict = Body(...)):
+    service = _has_service_token(request)
+    if not (service or _is_authed(request, allow_token=False, require_admin=True)):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    ip = (payload.get("ip") or "").strip()
+    if not ip:
+        return JSONResponse({"ok": False, "error": "ip required"}, status_code=400)
+    _audit("service:sentinel" if service else _client_ip(request), "mikrotik_unblock", ip)
+    ok, err = mikrotik.unblock_ip(ip)
+    # Unblocked by hand: it stays so until Alert restarts, and its attack count starts again.
+    key = mikrotik._canon_ip(ip) or ip              # events carry the canonical form
+    _auto_blocked.add(key, ttl=float("inf"))
+    _auto_hits.pop(key, None)
+    return {"ok": ok, "error": err if not ok else ""}
+
+
+@router.post("/api/mikrotik/rule/toggle")
+async def mikrotik_rule_toggle(request: Request, payload: dict = Body(...)):
+    if not _is_authed(request, allow_token=False, require_admin=True):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    rule_type = (payload.get("type") or "").strip()
+    index     = payload.get("index")
+    enable    = bool(payload.get("enable", True))
+    if rule_type not in ("filter", "nat") or index is None:
+        return JSONResponse({"ok": False, "error": "type and index required"}, status_code=400)
+    ok, err = mikrotik.toggle_rule(rule_type, int(index), enable)
+    return {"ok": ok, "error": err if not ok else ""}
+
+
+@router.get("/api/fail2ban/jails")
+async def fail2ban_jails(request: Request):
+    """Fail2ban jails across monitored hosts (SSH). Requires auth."""
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    hosts = collector.discover_hosts()
+    results = await asyncio.gather(
+        *(asyncio.to_thread(collector.fail2ban_jails, h) for h in hosts))
+    total = sum(j["banned_count"] for r in results if r.get("ok") for j in r["jails"])
+    return {"hosts": list(results), "total_banned": total}
+
+
+@router.post("/api/fail2ban/unban")
+async def fail2ban_unban(request: Request, payload: dict = Body(...)):
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    host = str(payload.get("host", "")).strip()
+    jail = str(payload.get("jail", "")).strip()
+    ip = str(payload.get("ip", "")).strip()
+    if not (host and jail and ip):
+        return JSONResponse({"ok": False, "error": "host, jail, ip required"}, status_code=400)
+    if host not in await asyncio.to_thread(collector.discover_hosts):
+        return JSONResponse({"ok": False, "error": "unknown host"}, status_code=400)
+    ok, out = await asyncio.to_thread(collector.fail2ban_unban, host, jail, ip)
+    if ok:
+        _audit(_client_ip(request), "fail2ban_unban", f"{host}/{jail}/{ip}")
+    return {"ok": ok, "error": "" if ok else out}
+
+
+@router.get("/api/geoblock/preview")
+def geoblock_preview(request: Request, countries: str = "", days: int = 7):
+    """How many attacking IPs/attacks a block of the selected countries would cover (from the DB)."""
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    codes = [c.strip() for c in countries.split(",") if c.strip()]
+    if not codes:
+        # offer the top countries as candidates
+        top = _query(
+            "SELECT country, COUNT(*) AS n, COUNT(DISTINCT src_ip) AS ips FROM attacks "
+            "WHERE ts >= strftime('%Y-%m-%dT%H:%M:%S','now','localtime', ?) AND country NOT IN ('','LAN','Unknown','?') "
+            "GROUP BY country ORDER BY n DESC LIMIT 15", (f"-{days} day",))
+        return {"countries": [], "top": top}
+    ph = ",".join("?" * len(codes))
+    rows = _query(
+        f"SELECT COUNT(DISTINCT src_ip) AS ips, COUNT(*) AS attacks FROM attacks "
+        f"WHERE country IN ({ph}) AND ts >= strftime('%Y-%m-%dT%H:%M:%S','now','localtime', ?) AND src_ip != ''",
+        (*codes, f"-{days} day"))
+    r = rows[0] if rows else {"ips": 0, "attacks": 0}
+    return {"countries": codes, "ips": r["ips"], "attacks": r["attacks"]}
+
+
+@router.post("/api/geoblock/apply")
+async def geoblock_apply(request: Request, payload: dict = Body(...)):
+    """Blocks attacking IPs from the selected countries on MikroTik (HOME only)."""
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    if not conf.router_blocking():
+        return JSONResponse({"ok": False, "error": "MikroTik is not configured"}, status_code=400)
+    codes = [str(c).strip() for c in payload.get("countries", []) if str(c).strip()]
+    if not codes:
+        return JSONResponse({"ok": False, "error": "countries required"}, status_code=400)
+    days = int(payload.get("days", 7))
+    limit = max(1, min(int(payload.get("limit", 200)), 500))
+    ph = ",".join("?" * len(codes))
+    rows = _query(
+        f"SELECT DISTINCT src_ip FROM attacks WHERE country IN ({ph}) "
+        f"AND ts >= strftime('%Y-%m-%dT%H:%M:%S','now','localtime', ?) AND src_ip != '' LIMIT ?",
+        (*codes, f"-{days} day", limit))
+    ips = [r["src_ip"] for r in rows if _is_public_ip(r["src_ip"])]
+    n, err = await asyncio.to_thread(
+        mikrotik.block_ips_batch, ips, f"geo:{'+'.join(codes)}", "4w")
+    if n:
+        _audit(_client_ip(request), "geoblock_apply", f"{'+'.join(codes)} → {n} IP")
+    return {"ok": bool(n), "blocked": n, "error": err}

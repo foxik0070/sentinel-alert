@@ -1,0 +1,71 @@
+[Unit]
+Description=Sentinel Alert honeypot (the internet-facing listeners)
+# Stopped and restarted together with the web service, which takes its events.
+PartOf=sentinel-alert.service
+After=network-online.target nftables.service sentinel-alert.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sentinel-alert-honeypot
+Group=sentinel-alert-honeypot
+WorkingDirectory=/opt/sentinel-alert
+# No outgoing connections (see the file). "-": without nft the honeypot still serves, the journal says the rule is missing.
+ExecStartPre=-+/usr/sbin/nft -f /opt/sentinel-alert/service/honeypot-outbound.nft
+ExecStopPost=-+/usr/sbin/nft delete table inet sentinel_alert_honeypot
+# Root prepares the only piece of configuration this service may see.
+ExecStartPre=+/usr/bin/install -d -m 0750 -o root -g sentinel-alert-honeypot /run/sentinel-alert-honeypot-conf
+ExecStartPre=+/usr/bin/python3 -I -B /opt/sentinel-alert/honeypot_conf.py /etc/sentinel/sentinel-alert.conf /run/sentinel-alert-honeypot-conf/honeypot.conf
+ExecStart=/opt/sentinel-alert/venv/bin/python3 -B /opt/sentinel-alert/honeypot_service.py
+Environment="PYTHONUNBUFFERED=1"
+Environment=SENTINEL_CONF=/run/sentinel-alert-honeypot-conf/honeypot.conf
+Environment=SENTINEL_PATHS_DATA_DIR=/var/lib/sentinel-alert-honeypot
+Environment=SENTINEL_HONEYPOT_SOCKET=/run/sentinel-alert-ipc/events.sock
+# How long events have been waiting (numbers only), read by the web service when the socket does not work.
+Environment=SENTINEL_HONEYPOT_STATE=/run/sentinel-alert-honeypot-state/delivery.json
+RuntimeDirectory=sentinel-alert-honeypot-state
+RuntimeDirectoryMode=0755
+StateDirectory=sentinel-alert-honeypot
+StateDirectoryMode=0700
+Restart=always
+RestartSec=10
+# 78 = switched off by [honeypot] enabled: ends here, without a restart and not as a failure.
+SuccessExitStatus=78
+RestartPreventExitStatus=78
+# Ports below 1024 and nothing else.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# No configuration, data, SSH key or SSH client within reach.
+InaccessiblePaths=-/etc/sentinel -/etc/ssh -/var/lib/sentinel-alert -/run/sentinel-alert -/usr/bin/ssh -/usr/bin/scp -/usr/bin/sftp -/usr/bin/ssh-agent -/usr/bin/ssh-add -/usr/bin/rsync
+ProtectProc=invisible
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RemoveIPC=yes
+UMask=0077
+LimitNOFILE=4096
+Nice=5
+CPUWeight=50
+IOWeight=50
+MemoryHigh=20%
+MemoryMax=30%
+TasksMax=256
+CPUQuota=100%
+
+[Install]
+WantedBy=sentinel-alert.service
