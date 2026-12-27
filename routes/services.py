@@ -1,0 +1,191 @@
+"""Service monitoring routes and the PiHole data route."""
+
+import asyncio
+import hmac
+import pihole
+import secrets
+import time
+import uuid as _uuid_mod
+from fastapi import Body, Request
+from fastapi.responses import JSONResponse
+from fastapi import APIRouter
+
+import service_checks
+from app_core import _is_authed, _request_role
+from service_checks import _check_security, _heartbeat_last, _load_services, _load_svc_settings, _run_check, _save_services, _save_svc_settings, _store_check_result, _svc_db_history, _svc_last, _svc_prev_state, _svc_uptime
+
+
+router = APIRouter()
+
+@router.get("/api/pihole/data")
+def pihole_data(request: Request):
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    return pihole.data_store
+
+
+# ── Service API ───────────────────────────────────────────────────────────────
+
+# Service checks: read for admin/viewer/token, write admin only. Previously
+# all paths were open, so anyone on the network could delete checks.
+@router.get("/api/services")
+async def services_list(request: Request):
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    services = _load_services()
+    admin = _request_role(request) == "a"
+    out = []
+    for s in services:
+        entry = dict(s)
+        if not admin:
+            entry.pop("token", None)   # heartbeat token only for the admin
+        entry["last_check_db"] = _svc_last(s["id"])
+        entry["uptime_24h"]    = _svc_uptime(s["id"], 24)
+        entry["uptime_30d"]    = _svc_uptime(s["id"], 720)
+        entry["spark"]         = _svc_db_history(s["id"], 50)
+        out.append(entry)
+    return out
+
+
+@router.post("/api/services")
+async def services_add(request: Request, payload: dict = Body(...)):
+    if not _is_authed(request, allow_token=False):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    stype = (payload.get("type") or "http").lower()
+    name  = (payload.get("name") or "").strip()
+    if stype in ("http", "https"):
+        target = (payload.get("target") or "").strip()
+        if not target:
+            return JSONResponse({"error": "target required"}, status_code=400)
+        if not target.startswith(("http://", "https://")):
+            target = f"{stype}://" + target
+        payload["target"] = target
+    elif stype in ("tcp", "ping", "dns"):
+        if not (payload.get("host") or "").strip():
+            return JSONResponse({"error": "host required"}, status_code=400)
+    svc = {
+        "id": str(_uuid_mod.uuid4()), "name": name or payload.get("target") or payload.get("host", ""),
+        "type": stype, "target": payload.get("target", ""), "host": payload.get("host", ""),
+        "port": payload.get("port"), "method": payload.get("method", "GET"),
+        "expected_status": int(payload.get("expected_status") or 200),
+        "expected_text": payload.get("expected_text", ""),
+        "dns_query": payload.get("dns_query", ""), "dns_server": payload.get("dns_server", ""),
+        "heartbeat_interval": int(payload.get("heartbeat_interval") or 300),
+        "ssl_verify": bool(payload.get("ssl_verify", True)),
+        "enabled": True,
+    }
+    if stype == "heartbeat":
+        svc["token"] = secrets.token_urlsafe(24)
+    services = _load_services()
+    services.append(svc)
+    _save_services(services)
+    return {"ok": True, "id": svc["id"]}
+
+
+@router.post("/api/services/preview")
+async def services_preview(request: Request, payload: dict = Body(...)):
+    if not _is_authed(request, allow_token=False):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    """Run check + security scan on a service definition without saving."""
+    stype = (payload.get("type") or "http").lower()
+    target = (payload.get("target") or "").strip()
+    if stype in ("http", "https") and target and not target.startswith(("http://", "https://")):
+        target = f"{stype}://" + target
+    svc = {
+        "id": "preview",
+        "name": payload.get("name", "preview"),
+        "type": stype,
+        "target": target,
+        "host": (payload.get("host") or "").strip(),
+        "port": payload.get("port"),
+        "method": (payload.get("method") or "GET").upper(),
+        "expected_status": int(payload.get("expected_status") or 200),
+        "expected_text": payload.get("expected_text") or "",
+        "dns_query": (payload.get("dns_query") or "").strip(),
+        "dns_server": (payload.get("dns_server") or "").strip(),
+        "heartbeat_interval": int(payload.get("heartbeat_interval") or 300),
+        "ssl_verify": bool(payload.get("ssl_verify", True)),
+        "enabled": True,
+    }
+    check_result = await _run_check(svc)
+    security = []
+    if stype in ("http", "https") and target:
+        security = await _check_security(target, svc["ssl_verify"])
+    return {"check": check_result, "security": security}
+
+
+@router.delete("/api/services/{sid}")
+async def services_delete(sid: str, request: Request):
+    if not _is_authed(request, allow_token=False):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    services = _load_services()
+    new = [s for s in services if s["id"] != sid]
+    if len(new) == len(services):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    _save_services(new)
+    _svc_prev_state.pop(sid, None)
+    _heartbeat_last.pop(sid, None)
+    return {"ok": True}
+
+
+@router.post("/api/services/check")
+async def services_check_all(request: Request):
+    if not _is_authed(request, allow_token=False):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    services = _load_services()
+    enabled = [s for s in services if s.get("enabled", True)]
+    results = await asyncio.gather(*[_run_check(s) for s in enabled], return_exceptions=True)
+    out = []
+    for svc, res in zip(enabled, results):
+        if isinstance(res, Exception):
+            res = {"id": svc["id"], "up": False, "message": str(res)}
+        await _store_check_result(svc, res)
+        out.append(res)
+    return out
+
+
+@router.post("/api/services/{sid}/check")
+async def services_check_one(sid: str, request: Request):
+    if not _is_authed(request, allow_token=False):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    services = _load_services()
+    svc = next((s for s in services if s["id"] == sid), None)
+    if not svc:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    res = await _run_check(svc)
+    await _store_check_result(svc, res)
+    return res
+
+
+@router.get("/api/services/settings")
+async def svc_settings_get(request: Request):
+    if not _is_authed(request):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    cfg = _load_svc_settings()
+    return {"interval_min": int(cfg.get("interval_min", 5))}
+
+
+@router.post("/api/services/settings")
+async def svc_settings_post(request: Request, payload: dict = Body(...)):
+    if not _is_authed(request, allow_token=False):
+        return JSONResponse({"error": "unauthorized"}, 401)
+    cfg = _load_svc_settings()
+    if "interval_min" in payload:
+        mins = max(1, min(60, int(payload["interval_min"])))
+        cfg["interval_min"] = mins
+        service_checks._svc_interval = mins * 60
+    _save_svc_settings(cfg)
+    return {"ok": True, "interval_min": cfg["interval_min"]}
+
+
+@router.post("/api/heartbeat/{sid}")
+async def heartbeat_ping(sid: str, request: Request):
+    """Ping of a watched service. Requires the service token in the header
+    X-Heartbeat-Token (created with the service, shown in its detail)."""
+    services = _load_services()
+    svc = next((s for s in services if s["id"] == sid and s.get("type") == "heartbeat"), None)
+    tok = request.headers.get("X-Heartbeat-Token") or ""
+    if not svc or not svc.get("token") or not hmac.compare_digest(tok, str(svc["token"])):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    _heartbeat_last[sid] = time.time()
+    return {"ok": True, "ts": int(_heartbeat_last[sid])}
