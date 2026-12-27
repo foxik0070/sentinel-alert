@@ -1,0 +1,13 @@
+# The honeypot's user may answer connections, never open one: not to the network, not to services on this machine.
+# Loaded by sentinel-alert-honeypot.service (ExecStartPre); only this table is touched. DNS stays open so that a
+# host name given as the listen address still resolves. The unix socket to the web service is not network traffic.
+# The first two lines make loading it again replace the table.
+table inet sentinel_alert_honeypot
+delete table inet sentinel_alert_honeypot
+table inet sentinel_alert_honeypot {
+	chain output {
+		type filter hook output priority 0; policy accept;
+		meta skuid "sentinel-alert-honeypot" meta l4proto { tcp, udp } th dport 53 accept
+		meta skuid "sentinel-alert-honeypot" ct state new counter reject
+	}
+}
