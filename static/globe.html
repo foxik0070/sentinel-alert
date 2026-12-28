@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="__LANG__" data-lang="__LANG__">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>SENTINEL-ALERT // GLOBE</title>
+<link rel="icon" type="image/svg+xml" href="/static/vendor/icon.svg">
+<link rel="stylesheet" href="/static/style.css">
+<!-- before globe.gl: it limits the frames of everything on the page -->
+<script src="/static/js/embed-frames.js"></script>
+<script src="/static/vendor/globe.gl.min.js"></script>
+</head>
+<!-- The globe for the phone application (routes/embed.py). Its markup comes from the marked parts of index.html. -->
+<body class="embed" data-look="__LOOK__">
+__GLOBE__
+<div id="embed-note" class="hidden" role="status"></div>
+<script src="/static/js/i18n.js"></script>
+<script src="/static/js/i18n/core.js"></script>
+<script src="/static/js/i18n/globe.js"></script>
+<script src="/static/js/00-theme.js"></script>
+<script src="/static/js/00-ui.js"></script>
+<script src="/static/js/00-actions.js"></script>
+<script src="/static/js/01-globe.js"></script>
+<script src="/static/js/embed.js"></script>
+</body>
+</html>
