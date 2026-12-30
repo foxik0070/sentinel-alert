@@ -1,0 +1,19 @@
+.git
+.venv
+node_modules
+__pycache__
+.pytest_cache
+*.pyc
+data/*.db
+data/backups
+data/reports
+data/watchlist.json
+Sentinel
+work
+# keys, secrets and state: they come as volumes, never inside the image
+conf
+data
+*.conf
+*.pem
+*.key
+.env
