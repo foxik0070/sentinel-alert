@@ -1,0 +1,80 @@
+/* The traps in detail (traps view script); the same file is in Sentinel Commander and in Sentinel Alert.
+   Categorical colours: a colour-blind safe set in a fixed order, its own steps for the light surface. */
+.trv {
+    --trv-bg: #121314; --trv-card: #1a1a19; --trv-fg: #efefef; --trv-muted: #a8a8a8; --trv-line: #34363a;
+    --k1: #338ced; --k2: #e76624; --k3: #00a888; --k4: #d28e05; --k5: #e24d8b; --k6: #0aac23; --k7: #9887ef;
+    position: fixed; inset: 0; z-index: 2000; background: rgba(0, 0, 0, .7); display: flex; align-items: center; justify-content: center;
+    color: var(--trv-fg); font-size: 13px;
+}
+body.light-mode .trv {
+    --trv-bg: #eef0f2; --trv-card: #fcfcfb; --trv-fg: #191919; --trv-muted: #55585c; --trv-line: #d5d8dc;
+    --k1: #257de0; --k2: #f47230; --k3: #00b894; --k4: #f2a600; --k5: #ee7fac; --k6: #008a17; --k7: #6a4ce2;
+}
+.trv * { box-sizing: border-box; }
+.trv-box { width: min(98vw, 1100px); height: 94vh; height: 94dvh; display: flex; flex-direction: column; background: var(--trv-bg); border: 1px solid var(--trv-line); border-radius: 8px; overflow: hidden; }
+.trv-head, .trv-tabs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--trv-line); }
+.trv .trv-head h2 { margin: 0 auto 0 0; font-size: 15px; color: var(--trv-fg); }
+.trv .trv-head label { display: flex; gap: 5px; align-items: center; margin: 0; color: var(--trv-muted); }
+.trv select, .trv .trv-btn { font: inherit; font-size: 12px; background: var(--trv-card); color: var(--trv-fg); border: 1px solid var(--trv-line); border-radius: 4px; padding: 4px 9px; margin: 0; width: auto; cursor: pointer; text-transform: none; letter-spacing: 0; }
+.trv .trv-btn:disabled { opacity: .4; cursor: default; }
+.trv .trv-btn:focus-visible, .trv select:focus-visible, .trv [tabindex]:focus-visible { outline: 2px solid var(--k1); outline-offset: 1px; }
+.trv-tabs { padding-top: 6px; padding-bottom: 6px; }
+.trv .trv-tabs .trv-btn[aria-selected="true"] { border-color: var(--k1); box-shadow: inset 0 -2px 0 var(--k1); font-weight: 600; }
+.trv .trv-link { background: none; border: 0; padding: 0 2px; color: var(--trv-fg); text-decoration: underline; }
+.trv-body { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
+.trv-body[aria-busy="true"] { opacity: .6; }
+.trv h3 { margin: 0 0 8px; font-size: 13px; color: var(--trv-fg); }
+.trv h4 { margin: 8px 0 4px; font-size: 12px; color: var(--trv-fg); }
+.trv-card { background: var(--trv-card); border: 1px solid var(--trv-line); border-radius: 6px; padding: 10px 12px; margin-bottom: 12px; min-width: 0; }
+.trv-cardhead { display: flex; justify-content: space-between; gap: 8px; align-items: center; margin-bottom: 4px; }
+.trv-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); column-gap: 12px; align-items: start; }
+.trv-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-bottom: 12px; }
+.trv-tile { background: var(--trv-card); border: 1px solid var(--trv-line); border-radius: 6px; padding: 8px 10px; display: flex; flex-direction: column; }
+.trv-tile b { font-size: 20px; overflow-wrap: anywhere; }
+.trv-tl, .trv-tile small, .trv-note { color: var(--trv-muted); }
+.trv-note { margin: 4px 0 8px; font-size: 12px; }
+.trv-error { padding: 24px; text-align: center; font-size: 14px; }
+.trv-scroll { overflow-x: auto; }
+.trv .trv-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.trv .trv-table th, .trv .trv-table td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--trv-line); vertical-align: top; background: none; color: var(--trv-fg); }
+.trv .trv-table th { color: var(--trv-muted); font-weight: 600; white-space: nowrap; position: static; }
+.trv .trv-table .trv-num, .trv .trv-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.trv code, .trv pre { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; color: var(--trv-fg); background: none; }
+.trv pre { margin: 4px 0; padding: 6px 8px; border: 0; border-left: 2px solid var(--trv-line); max-height: 220px; overflow: auto; }
+.trv-k1 { --c: var(--k1); } .trv-k2 { --c: var(--k2); } .trv-k3 { --c: var(--k3); } .trv-k4 { --c: var(--k4); }
+.trv-k5 { --c: var(--k5); } .trv-k6 { --c: var(--k6); } .trv-k7 { --c: var(--k7); }
+.trv-svg { width: 100%; min-width: 640px; height: auto; display: block; }
+.trv-grid { stroke: var(--trv-line); stroke-width: 1; }
+.trv-axis, .trv-nodetext { fill: var(--trv-muted); font-size: 11px; }
+.trv-nodetext { fill: var(--trv-fg); paint-order: stroke; stroke: var(--trv-card); stroke-width: 3px; }
+.trv-mark { fill: var(--c); stroke: var(--trv-card); stroke-width: 1; }
+.trv-hitbox { fill: transparent; }
+.trv-hit:hover .trv-hitbox, .trv-hit:focus .trv-hitbox { fill: var(--trv-line); fill-opacity: .4; }
+.trv-band { fill: var(--c); fill-opacity: .38; }
+.trv-band:hover, .trv-band:focus { fill-opacity: .75; }
+.trv-node { fill: var(--trv-muted); }
+.trv-spark { fill: none; stroke: var(--c); stroke-width: 2; }
+.trv-legend { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 6px; font-size: 12px; }
+.trv-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--c); margin-right: 5px; }
+.trv-bars { display: flex; flex-direction: column; gap: 5px; }
+.trv-bar { display: grid; grid-template-columns: minmax(90px, 42%) 1fr minmax(48px, max-content); gap: 8px; align-items: center; font-size: 12px; }
+.trv-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trv-track { display: block; height: 10px; }
+.trv-fill { display: block; height: 100%; background: var(--c); border-radius: 0 4px 4px 0; }
+.trv-heat { display: grid; grid-template-columns: 28px repeat(24, minmax(11px, 1fr)); gap: 2px; min-width: 360px; }
+.trv-axis-h { font-size: 10px; color: var(--trv-muted); }
+.trv-cell { height: 16px; border-radius: 2px; background: color-mix(in srgb, var(--k1) var(--v), var(--trv-line)); }
+.trv-badge, .trv-chip { display: inline-block; border: 1px solid var(--trv-line); border-radius: 10px; padding: 1px 8px; font-size: 11px; font-weight: 400; white-space: nowrap; }
+.trv-blocked { border-color: var(--k1); } .trv-earlier { border-style: dashed; }
+.trv-chip[class*="trv-k"] { border-left: 6px solid var(--c); }
+.trv-chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 3px 0; }
+.trv-chip.trv-chip { white-space: normal; }
+.trv .trv-timeline { list-style: none; margin: 0; padding: 0 0 0 12px; border-left: 2px solid var(--trv-line); }
+.trv-timeline li { margin-bottom: 12px; }
+.trv-timeline time { color: var(--trv-muted); font-size: 11px; }
+.trv-pager { display: flex; gap: 10px; justify-content: center; align-items: center; margin-top: 8px; }
+.trv-tip { position: fixed; pointer-events: none; background: var(--trv-card); color: var(--trv-fg); border: 1px solid var(--trv-muted); border-radius: 4px; padding: 5px 8px; font-size: 12px; max-width: 320px; overflow-wrap: anywhere; z-index: 2001; }
+@media (max-width: 700px) {
+    .trv-box { width: 100vw; height: 100vh; height: 100dvh; border: 0; border-radius: 0; }
+    .trv-body { padding: 8px; }
+}
