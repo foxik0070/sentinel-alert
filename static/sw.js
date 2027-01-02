@@ -1,0 +1,60 @@
+// Service worker — offline shell for Sentinel-Alert.
+// Strategy: app shell (static files) cache-first; API and WS always from the network.
+const CACHE = 'sentinel-shell-v5';
+const SHELL = [
+    '/',
+    '/static/style.css',
+    '/static/manifest.webmanifest',
+    '/static/js/00-ui.js',
+    '/static/js/01-globe.js',
+    '/static/js/02-devices.js',
+    '/static/js/03-core.js',
+    '/static/js/04-topology.js',
+    '/static/js/06-proxy.js',
+    '/static/js/07-netmap.js',
+    '/static/js/08-services.js',
+    '/static/js/09-mikrotik.js',
+    '/static/js/10-pihole.js',
+    '/static/js/11-ux.js',
+    '/static/js/12-evaluation.js',
+    '/static/js/13-traps.js',
+    '/static/js/14-traps-open.js',
+    '/static/traps.css',
+    '/static/vendor/globe.gl.min.js',
+    '/static/vendor/chart.umd.min.js',
+    '/static/vendor/d3.min.js',
+    '/static/vendor/icon-192.png',
+];
+
+self.addEventListener('install', e => {
+    e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+});
+
+self.addEventListener('activate', e => {
+    e.waitUntil(
+        caches.keys()
+            .then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k))))
+            .then(() => self.clients.claim())
+    );
+});
+
+self.addEventListener('fetch', e => {
+    const req = e.request;
+    if (req.method !== 'GET') return;
+    const url = new URL(req.url);
+    // Only the shell is kept: nothing with data (API, feeds, metrics, reports) stays in the browser after sign-out.
+    if (url.origin !== location.origin || !(SHELL.includes(url.pathname) || url.pathname.startsWith('/static/'))) return;
+
+    // Network-first with a cache fallback: assets update at runtime, during a network outage the app still starts.
+    e.respondWith(
+        fetch(req)
+            .then(resp => {
+                if (resp.ok && !resp.redirected) {
+                    const copy = resp.clone();
+                    caches.open(CACHE).then(c => c.put(url.pathname, copy));
+                }
+                return resp;
+            })
+            .catch(() => caches.match(url.pathname))
+    );
+});
